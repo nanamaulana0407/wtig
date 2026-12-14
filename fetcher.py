@@ -14,7 +14,9 @@ import sys
 import time
 from html.parser import HTMLParser
 
-PUBLISH_WINDOW_SEC = 1800  # hanya postingan <=30 menit yang diantrekan
+PUBLISH_WINDOW_SEC = 7200  # toleransi hingga 2 jam agar retry breaker tidak membuang post baru
+IG_FETCH_INTERVAL_SEC = 300  # IG maksimal 1 request per 5 menit per akun
+RESET_CUTOFF_GRACE_SEC = 1800  # pasca !resetcache: maksimal 30 menit terakhir
 DB_NAME = "reSwan"
 
 # Threads dua jalur bergantian antar-siklus (bukan berurutan dalam satu siklus,
@@ -107,9 +109,19 @@ def ig_username_from_og(title, desc):
     return ""
 
 
+def is_before_reset_cutoff(ts, reset_at, grace_sec=RESET_CUTOFF_GRACE_SEC):
+    if not reset_at or float(reset_at) <= 0:
+        return False
+    try:
+        val = float(ts or 0)
+    except (TypeError, ValueError):
+        return False
+    return val > 0 and val < (float(reset_at) - grace_sec)
+
+
 def clean_caption(desc):
     desc = html_lib.unescape(str(desc or "")).strip()
-    m = re.search(r':\s*"(.*)"\s*$', desc, re.DOTALL)
+    m = re.search(r':\s*"(.*)"\s*\.?\s*$', desc, re.DOTALL)
     if m and m.group(1).strip():
         return m.group(1).strip()
     return desc
@@ -248,9 +260,29 @@ class Store:
         return [t for t in data.get("targets", [])
                 if t.get("enabled", True) and t.get("platform") in ("instagram", "threads")]
 
-    def posted_ids(self):
+    def cache_state(self):
         doc = self.cache.find_one({"_id": "social_checker_cache"}) or {}
-        return set((doc.get("data") or {}).get("posted_ids", []))
+        data = doc.get("data") or {}
+        reset_at = float(data.get("cache_reset_at") or 0) if isinstance(data.get("cache_reset_at"), (int, float)) else 0.0
+        return set(data.get("posted_ids", [])), reset_at
+
+    def posted_ids(self):
+        posted, _ = self.cache_state()
+        return posted
+
+    def should_fetch_ig(self, ident, now=None, min_interval=IG_FETCH_INTERVAL_SEC):
+        now = now if now is not None else time.time()
+        doc = self.state.find_one({"_id": f"ig_last:{ident}"}) or {}
+        last_at = float(doc.get("last_fetch_at") or 0)
+        return (now - last_at) >= min_interval
+
+    def mark_ig_fetch(self, ident, now=None):
+        now = now if now is not None else time.time()
+        self.state.replace_one(
+            {"_id": f"ig_last:{ident}"},
+            {"_id": f"ig_last:{ident}", "last_fetch_at": now},
+            upsert=True,
+        )
 
     def mark_posted(self, vid):
         self.cache.update_one(
@@ -362,23 +394,23 @@ def ytdlp_video_url(store, url):
     return None
 
 
-def process_target(store, target, posted, threads_cycle=0):
-    platform = target["platform"]
-    ident = str(target.get("identifier") or "").lstrip("@").strip().lower()
-    if not ident:
+def process_target_group(store, platform, ident, group_targets, posted, reset_at=0.0, threads_cycle=0):
+    if not ident or not group_targets:
         return 0
     lane, lane_label = "ig_fetcher", ""
     if platform == "threads":
         chosen = threads_lane_for_cycle(threads_cycle)
         other = threads_lane_for_cycle(threads_cycle + 1)
-        # Jalur giliran ini breaker-nya terbuka -> pakai jalur sebelah
-        # (tetap satu request); dua-duanya terbuka -> lewati siklus ini.
         picked = chosen if not store.breaker_open(chosen["lane"]) else other
         lane, lane_label = picked["lane"], f" [{picked['label']}]"
     if store.breaker_open(lane):
         print(f"[fetcher] {platform} @{ident}{lane_label}: breaker terbuka, dilewati")
         return 0
     if platform == "instagram":
+        if not store.should_fetch_ig(ident):
+            print(f"[fetcher] instagram @{ident}: belum 5 menit sejak cek terakhir, dilewati")
+            return 0
+        store.mark_ig_fetch(ident)
         status, text, _ = http_get(
             f"https://www.instagram.com/{ident}/embed/",
             {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
@@ -406,18 +438,17 @@ def process_target(store, target, posted, threads_cycle=0):
                       "is_live": False, "is_story": False, "likes_str": "0", "replies_str": "0"}]
     if posts:
         store.record_success(lane)
-    elif platform == "threads":
-        # HTTP 200 kosong (login wall/halaman generik) bukan bukti jalur
-        # sehat: breaker tidak di-reset.
-        print(f"[fetcher] {platform} @{ident}{lane_label}: HTTP 200 kosong, breaker tidak di-reset")
     else:
-        store.record_success(lane)
+        # HTTP 200 kosong (login wall/halaman generik) bukan bukti jalur sehat: breaker tidak di-reset.
+        print(f"[fetcher] {platform} @{ident}{lane_label}: HTTP 200 kosong, breaker tidak di-reset")
     queued = 0
+    enqueued_keys = set()
     for post in posts[:3]:
         vid = post["video_id"]
         if vid in posted:
             continue
-        if is_too_old(post.get("timestamp")):
+        post_ts = post.get("timestamp")
+        if is_too_old(post_ts) or is_before_reset_cutoff(post_ts, reset_at):
             store.mark_posted(vid)  # dicatat lewat, tidak diterbitkan
             posted.add(vid)
             continue
@@ -432,12 +463,21 @@ def process_target(store, target, posted, threads_cycle=0):
                 post["video_url"] = video_url
             else:
                 store.negative_put(key, 45)
-        if store.enqueue(target, post):
-            store.meta_put(key, post)
-            queued += 1
-            print(f"[fetcher] antre {platform} @{ident}{lane_label} {vid}")
-        posted.add(vid)
+        for target in group_targets:
+            t_key = (str(target.get("id") or target.get("target_channel_id") or ""), vid)
+            if t_key in enqueued_keys:
+                continue
+            if store.enqueue(target, post):
+                store.meta_put(key, post)
+                queued += 1
+                enqueued_keys.add(t_key)
+                print(f"[fetcher] antre {platform} @{ident}{lane_label} {vid} -> ch={target.get('target_channel_id')}")
     return queued
+
+
+def process_target(store, target, posted, threads_cycle=0):
+    ident = str(target.get("identifier") or "").lstrip("@").strip().lower()
+    return process_target_group(store, target["platform"], ident, [target], posted, 0.0, threads_cycle)
 
 
 def main():
@@ -449,34 +489,44 @@ def main():
         return 2
     store = Store(uri)
     targets = store.targets()
-    random.shuffle(targets)  # stagger urutan antar siklus
-    posted = store.posted_ids()
+    posted, reset_at = store.cache_state()
     threads_cycle = store.next_threads_cycle() if any(
         t["platform"] == "threads" for t in targets) else 0
+
+    grouped = {}
+    for t in targets:
+        ident = str(t.get("identifier") or "").lstrip("@").strip().lower()
+        if not ident:
+            continue
+        grouped.setdefault((t["platform"], ident), []).append(t)
+    group_items = list(grouped.items())
+    random.shuffle(group_items)  # stagger urutan antar siklus
+
     total, stopped = 0, set()
-    for i, target in enumerate(targets):
-        if target["platform"] in stopped:
+    for i, ((platform, ident), group_targets) in enumerate(group_items):
+        if platform in stopped:
             continue
         if i:
             time.sleep(random.uniform(2.0, 4.0))
         try:
-            res = process_target(store, target, posted, threads_cycle)
+            res = process_target_group(store, platform, ident, group_targets, posted, reset_at, threads_cycle)
         except Exception as e:
-            print(f"[fetcher] error {target.get('platform')} {target.get('identifier')}: {type(e).__name__}")
+            print(f"[fetcher] error {platform} {ident}: {type(e).__name__}")
             res = 0
         if res < 0:
-            stopped.add(target["platform"])
+            stopped.add(platform)
         else:
             total += res
-    store.heartbeat(f"targets={len(targets)} queued={total}")
-    print(f"[fetcher] selesai: {len(targets)} target, {total} antre baru")
+    store.heartbeat(f"targets={len(targets)} groups={len(group_items)} queued={total}")
+    print(f"[fetcher] selesai: {len(targets)} target ({len(group_items)} akun unik), {total} antre baru")
     return 0
 
 
 def self_test():
     now = 1_700_000_000
-    assert not is_too_old(now - 1800, now) and is_too_old(now - 1801, now)
+    assert not is_too_old(now - PUBLISH_WINDOW_SEC, now) and is_too_old(now - PUBLISH_WINDOW_SEC - 1, now)
     assert not is_too_old(0, now)
+    assert is_before_reset_cutoff(now - 1801, now) and not is_before_reset_cutoff(now - 1799, now)
     doc = {}
     for _ in range(3):
         doc = breaker_next(doc, now)
@@ -485,6 +535,7 @@ def self_test():
     assert ig_username_from_og("Nama (@user.name) • Instagram", "") == "user.name"
     assert ig_username_from_og("", '10 likes, 2 comments - budi_1 on January 1, 2026: "halo"') == "budi_1"
     assert clean_caption('10 likes - budi on January 1, 2026: "halo &amp; hai"') == "halo & hai"
+    assert clean_caption('2,846 likes, 82 comments - rizwanfadilah.a.s on December 14, 2026: "kecintaan &amp; biar kita jadi kenangan &#064;manpaularo".') == "kecintaan & biar kita jadi kenangan @manpaularo"
     ig_html = '<script>s.handle({"x":"{\\"graphql_media\\":[{\\"shortcode_media\\":{\\"shortcode\\":\\"ABC123\\",\\"is_video\\":true,\\"taken_at_timestamp\\":%d,\\"display_url\\":\\"https://x/y.jpg\\",\\"owner\\":{\\"username\\":\\"budi\\"},\\"edge_media_to_caption\\":{\\"edges\\":[{\\"node\\":{\\"text\\":\\"halo\\"}}]}}}]}"})</script>' % now
     posts = parse_ig_embed(ig_html, "budi")
     assert posts and posts[0]["video_id"] == "ig_ABC123" and posts[0]["creator"] == "budi", posts

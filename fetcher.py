@@ -17,6 +17,28 @@ from html.parser import HTMLParser
 PUBLISH_WINDOW_SEC = 1800  # hanya postingan <=30 menit yang diantrekan
 DB_NAME = "reSwan"
 
+# Threads dua jalur bergantian antar-siklus (bukan berurutan dalam satu siklus,
+# itu menambah tekanan pemicu 429): satu request per target per siklus,
+# breaker terpisah per jalur. Jalur .net memakai nama breaker lama.
+THREADS_LANES = (
+    {"lane": "threads_fetcher", "label": "threads.net crawler",
+     "url": "https://www.threads.net/@{ident}",
+     "headers": {"User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+                 "Accept": "text/html,application/xhtml+xml",
+                 "Accept-Language": "en-US,en;q=0.9"}},
+    {"lane": "threads_fetcher_com", "label": "threads.com browser",
+     "url": "https://www.threads.com/@{ident}",
+     "headers": {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
+                 "Accept": "text/html,application/xhtml+xml",
+                 "Accept-Language": "en-US,en;q=0.9",
+                 "Referer": "https://www.threads.com/"}},
+)
+
+
+def threads_lane_for_cycle(cycle):
+    """Jalur Threads untuk siklus ini; bergantian tiap siklus."""
+    return THREADS_LANES[int(cycle or 0) % len(THREADS_LANES)]
+
 
 # ---------- fungsi murni (diuji --self-test) ----------
 def is_too_old(ts, now=None):
@@ -281,6 +303,14 @@ class Store:
             "next_retry_at": 0, "detected_at": time.time()}}, upsert=True)
         return bool(res.upserted_id)
 
+    def next_threads_cycle(self):
+        """Nomor siklus Threads berikutnya (persisten, untuk giliran jalur)."""
+        import pymongo
+        doc = self.state.find_one_and_update(
+            {"_id": "threads_lane"}, {"$inc": {"cycle": 1}},
+            upsert=True, return_document=pymongo.ReturnDocument.AFTER) or {}
+        return int(doc.get("cycle") or 1) - 1
+
     def heartbeat(self, note):
         self.state.replace_one({"_id": "heartbeat"}, {
             "_id": "heartbeat", "last_run_at": time.time(), "note": note}, upsert=True)
@@ -332,14 +362,21 @@ def ytdlp_video_url(store, url):
     return None
 
 
-def process_target(store, target, posted):
+def process_target(store, target, posted, threads_cycle=0):
     platform = target["platform"]
     ident = str(target.get("identifier") or "").lstrip("@").strip().lower()
     if not ident:
         return 0
-    lane = "ig_fetcher" if platform == "instagram" else "threads_fetcher"
+    lane, lane_label = "ig_fetcher", ""
+    if platform == "threads":
+        chosen = threads_lane_for_cycle(threads_cycle)
+        other = threads_lane_for_cycle(threads_cycle + 1)
+        # Jalur giliran ini breaker-nya terbuka -> pakai jalur sebelah
+        # (tetap satu request); dua-duanya terbuka -> lewati siklus ini.
+        picked = chosen if not store.breaker_open(chosen["lane"]) else other
+        lane, lane_label = picked["lane"], f" [{picked['label']}]"
     if store.breaker_open(lane):
-        print(f"[fetcher] {platform} @{ident}: breaker terbuka, dilewati")
+        print(f"[fetcher] {platform} @{ident}{lane_label}: breaker terbuka, dilewati")
         return 0
     if platform == "instagram":
         status, text, _ = http_get(
@@ -347,18 +384,14 @@ def process_target(store, target, posted):
             {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
              "Accept-Language": "en-US,en;q=0.9", "Referer": "https://www.instagram.com/"})
     else:
-        status, text, _ = http_get(
-            f"https://www.threads.net/@{ident}",
-            {"User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
-             "Accept": "text/html,application/xhtml+xml", "Accept-Language": "en-US,en;q=0.9"})
+        status, text, _ = http_get(picked["url"].format(ident=ident), picked["headers"])
     if status == 429:
         store.record_429(lane)
-        print(f"[fetcher] {platform} @{ident}: HTTP 429, berhenti untuk jalur ini")
+        print(f"[fetcher] {platform} @{ident}{lane_label}: HTTP 429, berhenti untuk jalur ini")
         return -1
     if status != 200 or not text:
-        print(f"[fetcher] {platform} @{ident}: HTTP {status}")
+        print(f"[fetcher] {platform} @{ident}{lane_label}: HTTP {status}")
         return 0
-    store.record_success(lane)
     posts = parse_ig_embed(text, ident) if platform == "instagram" else parse_threads_posts(text, ident)
     if not posts and platform == "threads":
         desc = extract_meta(text, "og:description", "description")
@@ -371,6 +404,14 @@ def process_target(store, target, posted):
                       "thumbnail": extract_meta(text, "og:image") or None,
                       "media_url": None, "media_list": [], "platform": "threads",
                       "is_live": False, "is_story": False, "likes_str": "0", "replies_str": "0"}]
+    if posts:
+        store.record_success(lane)
+    elif platform == "threads":
+        # HTTP 200 kosong (login wall/halaman generik) bukan bukti jalur
+        # sehat: breaker tidak di-reset.
+        print(f"[fetcher] {platform} @{ident}{lane_label}: HTTP 200 kosong, breaker tidak di-reset")
+    else:
+        store.record_success(lane)
     queued = 0
     for post in posts[:3]:
         vid = post["video_id"]
@@ -394,7 +435,7 @@ def process_target(store, target, posted):
         if store.enqueue(target, post):
             store.meta_put(key, post)
             queued += 1
-            print(f"[fetcher] antre {platform} @{ident} {vid}")
+            print(f"[fetcher] antre {platform} @{ident}{lane_label} {vid}")
         posted.add(vid)
     return queued
 
@@ -410,6 +451,8 @@ def main():
     targets = store.targets()
     random.shuffle(targets)  # stagger urutan antar siklus
     posted = store.posted_ids()
+    threads_cycle = store.next_threads_cycle() if any(
+        t["platform"] == "threads" for t in targets) else 0
     total, stopped = 0, set()
     for i, target in enumerate(targets):
         if target["platform"] in stopped:
@@ -417,7 +460,7 @@ def main():
         if i:
             time.sleep(random.uniform(2.0, 4.0))
         try:
-            res = process_target(store, target, posted)
+            res = process_target(store, target, posted, threads_cycle)
         except Exception as e:
             print(f"[fetcher] error {target.get('platform')} {target.get('identifier')}: {type(e).__name__}")
             res = 0
@@ -448,6 +491,14 @@ def self_test():
     th = '<script type="application/json" data-sjs>{"thread_items":[{"post":{"code":"XYZ","taken_at":%d,"user":{"username":"budi"},"caption":{"text":"hai &amp; halo"}}}]}</script>' % now
     posts = parse_threads_posts(th, "budi")
     assert posts and posts[0]["video_id"] == "threads_XYZ" and posts[0]["description"] == "hai & halo", posts
+    # Dua jalur Threads bergantian antar-siklus, breaker terpisah.
+    lane0, lane1 = threads_lane_for_cycle(0), threads_lane_for_cycle(1)
+    assert lane0["label"] == "threads.net crawler" and "threads.net" in lane0["url"]
+    assert lane1["label"] == "threads.com browser" and "threads.com" in lane1["url"]
+    assert lane0["lane"] != lane1["lane"]
+    assert threads_lane_for_cycle(2) is lane0 and threads_lane_for_cycle(3) is lane1
+    assert "facebookexternalhit" in lane0["headers"]["User-Agent"]
+    assert "Chrome" in lane1["headers"]["User-Agent"]
     print("SELF-TEST OK")
     return 0
 

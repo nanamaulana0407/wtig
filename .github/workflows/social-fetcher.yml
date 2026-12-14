@@ -1,0 +1,27 @@
+name: social-fetcher
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: social-fetcher
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Self-test
+        run: python fetcher.py --self-test
+      - name: Fetch IG/Threads into Mongo queue
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          IG_SESSION_ID: ${{ secrets.IG_SESSION_ID }}
+        run: python fetcher.py

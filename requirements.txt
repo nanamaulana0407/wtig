@@ -1,0 +1,3 @@
+pymongo>=4.6
+curl-cffi>=0.7
+yt-dlp>=2024.8
